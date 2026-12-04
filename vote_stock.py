@@ -85,8 +85,26 @@ def setup_chrome_driver():
     options.add_argument("--log-level=3")
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
     options.add_experimental_option('useAutomationExtension', False)
-    
+
+    # 關閉「區域網路存取」權限檢查，避免跳出「存取這部裝置上的其他應用程式和服務」彈窗
+    options.add_argument(
+        "--disable-features=LocalNetworkAccessChecks,LocalNetworkAccessPermissionPrompt,"
+        "PrivateNetworkAccessPermissionPrompt"
+    )
+
     driver = webdriver.Chrome(options=options)
+
+    # 備援：透過 CDP 直接授予 TDCC 網站區域網路存取權限（不同 Chrome 版本權限名稱不同，逐一嘗試）
+    for perm in ("localNetworkAccess", "localNetwork", "loopbackNetwork"):
+        try:
+            driver.execute_cdp_cmd("Browser.setPermission", {
+                "origin": "https://stockservices.tdcc.com.tw",
+                "permission": {"name": perm},
+                "setting": "granted",
+            })
+        except Exception:
+            pass
+
     return driver
 
 
