@@ -454,6 +454,46 @@ class VoteHandler:
         total_failed = 0
         total_scanned = 0
         _recorded_keys: set = set()  # 已記錄到 companies_info 的 (code, meeting_date)（避免重複）
+        failed_keys: set = set()     # 本次執行投票失敗的 (code, meeting_date)，之後掃描時跳過，避免無限重試
+
+        def _parse_company_row(row) -> dict | None:
+            """解析公司列：col[0] 代號+簡稱、col[1] 會議日期+投票起訖、col[4] eGift 資格+領取日"""
+            cols = row.find_elements(By.TAG_NAME, 'td')
+            if len(cols) < 2:
+                return None
+            parts = cols[0].text.strip().split()
+            if not parts:
+                return None
+            date_parts = cols[1].text.strip().split()
+            egift_qualify = "-"
+            receipt_date = "-"
+            if len(cols) > 4:
+                egift_lines = [l.strip() for l in cols[4].text.strip().splitlines() if l.strip()]
+                if egift_lines:
+                    egift_qualify = egift_lines[0]
+                    receipt_date = egift_lines[1] if len(egift_lines) > 1 else "-"
+            return {
+                'code': parts[0],
+                'name': " ".join(parts[1:]) if len(parts) > 1 else "未知",
+                'meeting_date': date_parts[0] if date_parts else "-",
+                'vote_period': date_parts[1] if len(date_parts) > 1 else "-",
+                'egift_qualify': egift_qualify,
+                'receipt_date': receipt_date,
+            }
+
+        def _set_company_status(info: dict, status: str):
+            """以 (code, meeting_date) 更新 companies_info 中既有紀錄的狀態；不存在才新增，避免重複列"""
+            key = (info['code'], info['meeting_date'])
+            for rec in self.companies_info:
+                if (rec.get('code'), rec.get('meeting_date')) == key:
+                    rec['status'] = status
+                    return
+            _recorded_keys.add(key)
+            self.companies_info.append({**info, 'status': status})
+
+        def _mark_failed(info: dict):
+            failed_keys.add((info['code'], info['meeting_date']))
+            _set_company_status(info, '投票失敗')
 
         def _record_all_companies_on_page():
             """掃描當前頁所有公司列（含已投票），補錄尚未記錄的公司到 companies_info。"""
@@ -529,11 +569,32 @@ class VoteHandler:
             unvoted_companies = self.page_navigator.find_all_unvoted_companies()
             logger.debug("掃描到 %d 家未投票公司", len(unvoted_companies))
 
-            if not unvoted_companies:
-                # 當前頁無未投票公司 → 嘗試翻到下一頁
+            # 挑出第一家「未投票且本次尚未失敗過」的公司
+            company_row = None
+            info = None
+            skipped_failed = 0
+            for row in unvoted_companies:
+                try:
+                    parsed = _parse_company_row(row)
+                except Exception as e:
+                    logger.warning("解析公司列失敗: %.60s", e)
+                    continue
+                if not parsed:
+                    continue
+                if (parsed['code'], parsed['meeting_date']) in failed_keys:
+                    skipped_failed += 1
+                    continue
+                company_row, info = row, parsed
+                break
+
+            if company_row is None:
+                # 當前頁無可投票公司（沒有未投票，或只剩本次已失敗的）→ 嘗試翻到下一頁
                 cur, tot = self.page_navigator._get_page_info()
                 page_info = f"第 {cur}/{tot} 頁" if tot > 0 else "目前頁"
-                log_msg_func(f"📄 {page_info} 無未投票公司，嘗試翻頁...")
+                if skipped_failed:
+                    log_msg_func(f"📄 {page_info} 剩 {skipped_failed} 家先前投票失敗的公司（略過不重試），嘗試翻頁...")
+                else:
+                    log_msg_func(f"📄 {page_info} 無未投票公司，嘗試翻頁...")
 
                 if self.page_navigator.go_to_next_page():
                     self._wait_page_ready(timeout=10)
@@ -541,50 +602,12 @@ class VoteHandler:
                 else:
                     log_msg_func("✓ 已完成所有頁面投票，投票循環結束")
                     break
-            
+
             total_scanned += 1
-            
-            # 獲取第一個未投票公司
-            company_row = unvoted_companies[0]
-            
-            try:
-                # 重新獲取公司完整資訊（避免使用陳舊的元素引用）
-                cols = company_row.find_elements(By.TAG_NAME, 'td')
-                if not cols:
-                    total_failed += 1
-                    self.companies_info.append({'code': '未知', 'name': '未知', 'status': '投票失敗'})
-                    continue
-                
-                # col[0]: 證券代號 + 公司簡稱
-                first_col_text = cols[0].text.strip()
-                parts = first_col_text.split()
-                company_code = parts[0] if parts else ""
-                company_name = " ".join(parts[1:]) if len(parts) > 1 else "未知"
-                
-                # col[1]: 會議日期 + 投票起訖日
-                date_col = cols[1].text.strip() if len(cols) > 1 else ""
-                date_parts = date_col.split()
-                meeting_date = date_parts[0] if date_parts else "-"
-                vote_period = date_parts[1] if len(date_parts) > 1 else "-"
-                
-                # col[4]: 符合eGift資格 + 開始領取日
-                egift_qualify = "-"
-                receipt_date = "-"
-                if len(cols) > 4:
-                    egift_col = cols[4].text.strip()
-                    egift_lines = [l.strip() for l in egift_col.splitlines() if l.strip()]
-                    if egift_lines:
-                        egift_qualify = egift_lines[0]
-                        receipt_date = egift_lines[1] if len(egift_lines) > 1 else "-"
-                
-                log_msg_func(f"\n═══ 公司 [{total_voted + total_failed + 1}] {company_name} ({company_code}) ═══")
-            
-            except Exception as e:
-                log_msg_func(f"⚠️  無法取得公司信息: {str(e)[:50]}")
-                total_failed += 1
-                self.companies_info.append({'code': '未知', 'name': '未知', 'status': '投票失敗'})
-                continue
-            
+            company_code = info['code']
+            company_name = info['name']
+            log_msg_func(f"\n═══ 公司 [{total_voted + total_failed + 1}] {company_name} ({company_code}) ═══")
+
             # 在當前公司行中查找和點擊投票按鈕
             try:
                 vote_button = company_row.find_element(By.XPATH, './/a[contains(.,"投票")] | .//button[contains(.,"投票")]')
@@ -604,31 +627,26 @@ class VoteHandler:
                     log_msg_func(f"❌ 備用方法也失敗: {str(e2)[:50]}")
                     self.screenshot_handler.save_error_screenshot(f"vote_btn_fail_{company_code}")
                     total_failed += 1
-                    self.companies_info.append({
-                        'code': company_code,
-                        'name': company_name,
-                        'status': '投票失敗'
-                    })
+                    _mark_failed(info)
                     continue
-            
+
             # 進行投票
             vote_result = self._vote_with_agree_button()
-            
+
             if vote_result.get('failed', 0) > 0:
                 log_msg_func("⚠️  快速投票失敗，進行逐個投票...")
                 vote_result = self._find_and_vote_all()
-            
+
             if vote_result.get('total', 0) > 0:
                 log_msg_func("✓ 提交投票...")
                 try:
-                    # self.screenshot_handler.capture(f"before_submit_{company_code}")
                     code, msg = self.page_navigator.submit_vote()
                     self._dismiss_msg_dialog()
                     # 等待確認按鈕（取代 time.sleep(1)）
                     self._wait_clickable(
                         "//button[contains(.,'確認')] | //a[contains(.,'確認')]",
                         timeout=5)
-                    
+
                     # 點擊確認按鈕就會自動返回投票列表
                     code, msg = self.page_navigator.click_query_button()
                     # 等待列表頁面刷新完成（先等元素出現，再等頁面穩定）
@@ -639,37 +657,13 @@ class VoteHandler:
 
                     log_msg_func("✓ 投票完成，準備掃描下一個公司...")
                     total_voted += 1
-                    # 若已被 _record_all_companies_on_page 記錄為「未投票」，更新狀態
-                    for rec in self.companies_info:
-                        if rec['code'] == company_code:
-                            rec['status'] = '已投票'
-                            break
-                    else:
-                        # 若尚未記錄（不應發生，作為保險）
-                        _recorded_codes.add(company_code)
-                        self.companies_info.append({
-                            'code': company_code,
-                            'name': company_name,
-                            'meeting_date': meeting_date,
-                            'vote_period': vote_period,
-                            'status': '已投票',
-                            'egift_qualify': egift_qualify,
-                            'receipt_date': receipt_date
-                        })
-                
+                    _set_company_status(info, '已投票')
+
                 except Exception as e:
                     log_msg_func(f"❌ 提交或確認失敗: {str(e)[:60]}")
                     self.screenshot_handler.save_error_screenshot(f"submit_fail_{company_code}")
                     total_failed += 1
-                    self.companies_info.append({
-                        'code': company_code,
-                        'name': company_name,
-                        'meeting_date': meeting_date,
-                        'vote_period': vote_period,
-                        'status': '投票失敗',
-                        'egift_qualify': egift_qualify,
-                        'receipt_date': receipt_date
-                    })
+                    _mark_failed(info)
                     # 嘗試返回列表
                     try:
                         self.driver.back()
@@ -680,21 +674,19 @@ class VoteHandler:
                 log_msg_func(f"❌ 投票內容為空或無法識別")
                 self.screenshot_handler.save_error_screenshot(f"vote_empty_{company_code}")
                 total_failed += 1
-                self.companies_info.append({
-                    'code': company_code,
-                    'name': company_name,
-                    'meeting_date': meeting_date,
-                    'vote_period': vote_period,
-                    'status': '投票失敗',
-                    'egift_qualify': egift_qualify,
-                    'receipt_date': receipt_date
-                })
-            
+                _mark_failed(info)
+                # 返回列表，避免停留在投票頁導致下一輪掃描不到列表
+                try:
+                    self.driver.back()
+                    self._wait_page_ready(timeout=5)
+                except Exception:
+                    pass
+
             # 防止無限迴圈：如果掃描次數太多仍有未投票公司，可能是頁面問題
             if total_scanned > 1000:
                 log_msg_func(f"⚠️  掃描次數達到1000次，可能存在頁面問題，停止投票")
                 break
-        
+
         return {
             'total': total_voted + total_failed,
             'voted': total_voted,

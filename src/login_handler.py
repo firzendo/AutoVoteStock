@@ -305,22 +305,49 @@ class LoginHandler:
         Returns:
             tuple: (code, msg) - 0成功，-204為錯誤
         """
-        time.sleep(2)
-        
-        current_url = self.driver.current_url
-        logger.info("當前頁面URL: %s", current_url)
-        
-        if "login" not in current_url.lower():
-            logger.info("✓ 已離開登入頁面")
-            return (0, "登入成功")
-        
-        error_elements = self.driver.find_elements(By.CSS_SELECTOR, ".alert-danger, .error")
-        if error_elements:
-            logger.error("❌ 登入失敗: %s", error_elements[0].text[:50])
-            raise Exception(f"登入失敗: {error_elements[0].text[:50]}")
-        
-        logger.warning("⚠️  無法確定登入狀態")
-        return (0, "登入狀態未知，繼續進行")
+        # 若輸入框是在 iframe 中找到的，先切回主頁面再判斷
+        try:
+            self.driver.switch_to.default_content()
+        except Exception:
+            pass
+
+        # 在 LOGIN_TIMEOUT 秒內輪詢，直到出現投票列表頁（或系統維護頁）才算登入成功；
+        # 券商網路憑證需等待本機元件處理，不能只等固定秒數就當作成功
+        logger.info("⏳ 等待登入完成（最多 %s 秒）...", self.login_timeout)
+        deadline = time.time() + self.login_timeout
+        while time.time() < deadline:
+            try:
+                if self._is_logged_in_page():
+                    logger.info("✓ 已進入投票列表頁面: %s", self.driver.current_url)
+                    return (0, "登入成功")
+
+                error_elements = [e for e in self.driver.find_elements(By.CSS_SELECTOR, ".alert-danger, .error")
+                                  if e.is_displayed() and e.text.strip()]
+                if error_elements:
+                    msg = error_elements[0].text.strip()[:50]
+                    logger.error("❌ 登入失敗: %s", msg)
+                    return (-204, f"登入失敗: {msg}")
+            except Exception:
+                # 頁面跳轉中、alert 出現等暫時性狀況，下一輪再判斷
+                pass
+            time.sleep(1)
+
+        logger.error("❌ 等待 %s 秒仍未進入投票列表頁面（目前 URL: %s）", self.login_timeout, self.driver.current_url)
+        return (-204, f"登入逾時（{self.login_timeout} 秒），請確認憑證是否完成驗證，或調高 .env 的 LOGIN_TIMEOUT")
+
+    def _is_logged_in_page(self) -> bool:
+        """判斷是否已在登入後頁面：投票列表（投票狀況欄/未投票/已投票）、系統維護訊息，
+        或已離開登入頁且頁面上有登出按鈕（例如沒有任何股東會時的空列表）"""
+        markers = (
+            '//*[contains(text(), "投票狀況")]'
+            ' | //td[contains(., "未投票") or contains(., "已投票")]'
+            ' | //*[contains(text(), "系統維護中") or contains(text(), "Scheduled system maintenance")]'
+        )
+        if self.driver.find_elements(By.XPATH, markers):
+            return True
+        if "login" not in self.driver.current_url.lower():
+            return bool(self.driver.find_elements(By.XPATH, '//*[contains(text(), "登出") and not(contains(text(), "登出後"))]'))
+        return False
     
     def execute_login_flow(self, log_msg_func):
         """

@@ -22,6 +22,7 @@ class ScreenshotHandler:
         self.screenshotted_companies = self._load_screenshotted_from_disk()
         self.egift_skipped_companies: set = set()  # 因符合eGift資格而略過截圖的公司代碼
         self.manual_skip_companies: set = self._load_skip_list_from_env()  # .env 手動截圖跳過名單
+        self.screenshot_failed_keys: set = set()  # 本次截圖失敗的 (code, meeting_date)，不再重試，避免無限迴圈
         # 使用傳入的 page_navigator 或創建新的
         self.page_navigator = page_navigator
 
@@ -141,6 +142,10 @@ class ScreenshotHandler:
                         if screen_key in self.screenshotted_companies:
                             log_msg_func(f"   ℹ️  {company_name} ({company_code}) 已截圖，跳過")
                             continue
+
+                        # 本次已嘗試但失敗者不再重試（否則會一直重新處理同一家）
+                        if screen_key in self.screenshot_failed_keys:
+                            continue
                         
                         # 手動跳過名單（.env SCREENSHOT_SKIP_LIST）
                         if company_code in self.manual_skip_companies:
@@ -187,6 +192,7 @@ class ScreenshotHandler:
                         
                         if not query_clicked:
                             log_msg_func(f"   ⚠️  找不到查詢連結，跳過此公司")
+                            self.screenshot_failed_keys.add(screen_key)
                             continue
                         
                         time.sleep(3)  # 等待查詢結果頁面加載
@@ -198,6 +204,7 @@ class ScreenshotHandler:
                             log_msg_func(f"   ✓ 截圖完成")
                         except Exception as e:
                             log_msg_func(f"   ⚠️  截圖失敗: {str(e)[:50]}")
+                            self.screenshot_failed_keys.add(screen_key)
                         
                         # 返回列表頁
                         time.sleep(1)
@@ -238,8 +245,10 @@ class ScreenshotHandler:
                         break  # 處理完一家後，重新獲取列表
                     
                     except Exception as row_error:
-                        # 此行處理失敗，繼續下一行
+                        # 此行處理失敗，繼續下一行；若已開始處理該公司，標記失敗避免重複處理
                         log_msg_func(f"   ⚠️  行處理失敗: {str(row_error)[:50]}")
+                        if found_unscreenshotted and screen_key not in self.screenshotted_companies:
+                            self.screenshot_failed_keys.add(screen_key)
                         continue
                 
                 # 如果沒找到未截圖的公司，表示當前頁完成
