@@ -72,10 +72,8 @@ def setup_chrome_driver():
     # 開啟Chrome無痕模式
     options.add_argument("--incognito")
     
-    # 強制解決區域網路彈窗與通知
+    # 封鎖通知彈窗（區域網路存取權限改由下方 CDP 僅授權給 TDCC 網站，不對所有網站全域開放）
     prefs = {
-        "profile.default_content_setting_values.local_network_access": 1,
-        "profile.managed_default_content_settings.local_network_access": 1,
         "profile.default_content_setting_values.notifications": 2
     }
     options.add_experimental_option("prefs", prefs)
@@ -86,15 +84,12 @@ def setup_chrome_driver():
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
     options.add_experimental_option('useAutomationExtension', False)
 
-    # 關閉「區域網路存取」權限檢查，避免跳出「存取這部裝置上的其他應用程式和服務」彈窗
-    options.add_argument(
-        "--disable-features=LocalNetworkAccessChecks,LocalNetworkAccessPermissionPrompt,"
-        "PrivateNetworkAccessPermissionPrompt"
-    )
-
     driver = webdriver.Chrome(options=options)
 
-    # 備援：透過 CDP 直接授予 TDCC 網站區域網路存取權限（不同 Chrome 版本權限名稱不同，逐一嘗試）
+    # 僅授予 TDCC 網站區域網路存取權限，避免跳出「存取這部裝置上的其他應用程式和服務」彈窗
+    # （不使用 --disable-features 全域關閉，以免其他網站也能存取本機/內網）
+    # 不同 Chrome 版本權限名稱不同，逐一嘗試
+    granted = []
     for perm in ("localNetworkAccess", "localNetwork", "loopbackNetwork"):
         try:
             driver.execute_cdp_cmd("Browser.setPermission", {
@@ -102,8 +97,13 @@ def setup_chrome_driver():
                 "permission": {"name": perm},
                 "setting": "granted",
             })
+            granted.append(perm)
         except Exception:
             pass
+    if granted:
+        logger.info("已授予 TDCC 區域網路權限: %s", ", ".join(granted))
+    else:
+        logger.warning("⚠️  無法透過 CDP 授予 TDCC 區域網路權限，可能會跳出權限彈窗，請手動按「允許」")
 
     return driver
 

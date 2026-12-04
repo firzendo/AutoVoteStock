@@ -90,7 +90,11 @@ class LoginHandler:
             if code == 0:
                 logger.info("✓ 已選擇憑證種類: %s", self.cert_type)
             else:
-                logger.warning("⚠️  無法自動選擇憑證種類")
+                logger.warning("⚠️  無法自動選擇憑證種類「%s」", self.cert_type)
+                try:
+                    input("🔔 請在瀏覽器中手動選擇憑證種類，然後按 Enter 鍵繼續...\n")
+                except EOFError:
+                    return (-202, f"無法選擇憑證種類: {self.cert_type}")
         
         # 嘗試找到並點擊登入/確認按鈕
         code, msg = self._click_login_button()
@@ -138,22 +142,18 @@ class LoginHandler:
             tuple: (code, msg) - 0成功，-205為沒有對話框（不是錯誤）
         """
         try:
-            # 尋找「允許」相關的按鈕
+            # 只點擊「權限相關對話框」內文字為「允許」的按鈕；
+            # 不再點擊頁面上任意的「確認／同意」按鈕，避免誤同意條款或授權等非預期對話框。
+            # （註：Chrome 原生的區域網路權限彈窗不在 DOM 中，已改由 vote_stock.py 以 CDP 授權處理）
+            dialog_xpath = (
+                '//*[(@role="dialog" or contains(@class, "modal") or contains(@class, "dialog"))'
+                ' and (contains(., "權限") or contains(., "存取"))]'
+            )
             allow_button_selectors = [
-                # 權限對話框的「允許」按鈕
-                (By.XPATH, '//button[contains(text(), "允許")]'),
-                (By.XPATH, '//a[contains(text(), "允許")]'),
-                
-                # 通用確認按鈕
-                (By.XPATH, '//button[contains(text(), "確認")]'),
-                (By.XPATH, '//button[contains(text(), "同意")]'),
-                (By.XPATH, '//button[@class="btn-primary" or contains(@class, "allow")]'),
-                
-                # 對話框確認按鈕
-                (By.CSS_SELECTOR, 'button.permission-allow'),
-                (By.CSS_SELECTOR, 'button[onclick*="allow"]'),
+                (By.XPATH, dialog_xpath + '//button[normalize-space(.)="允許"]'),
+                (By.XPATH, dialog_xpath + '//a[normalize-space(.)="允許"]'),
             ]
-            
+
             for by, value in allow_button_selectors:
                 buttons = self.driver.find_elements(by, value)
                 for button in buttons:
@@ -188,37 +188,63 @@ class LoginHandler:
         """
         logger.info("🔍 正在尋找憑證種類選擇器（目標: %s）...", self.cert_type)
         time.sleep(1)
-        
-        # 方式1：Radio buttons
+        target = self._normalize_cert_text(self.cert_type)
+
+        # 方式1：Radio buttons（必須比對到標籤文字與 CERT_TYPE 相符才點擊）
         radios = self.driver.find_elements(By.XPATH, '//input[@type="radio"]')
         for radio in radios:
+            label = self._normalize_cert_text(self._get_radio_label_text(radio))
+            if not label or target not in label:
+                continue
             if not radio.is_selected():
-                radio.click()
+                try:
+                    radio.click()
+                except Exception:
+                    self.driver.execute_script("arguments[0].click();", radio)
                 time.sleep(0.3)
-                if radio.is_selected():
-                    logger.info("✓ 已選擇")
-                    return (0, "已選擇憑證")
-        
-        # 方式2：Select dropdown
+            if radio.is_selected():
+                logger.info("✓ 已選擇: %s", label)
+                return (0, f"已選擇: {label}")
+
+        # 方式2：Select dropdown（忽略空白選項，避免空字串誤判為相符）
         selects = self.driver.find_elements(By.TAG_NAME, 'select')
         for dropdown in selects:
             if dropdown.is_displayed():
                 select = Select(dropdown)
                 for option in select.options:
-                    if self.cert_type in option.text or option.text in self.cert_type:
+                    text = self._normalize_cert_text(option.text)
+                    if text and (target in text or text in target):
                         option.click()
                         logger.info("✓ 已選擇: %s", option.text)
                         return (0, f"已選擇: {option.text}")
-        
+
         # 方式3：Buttons
-        buttons = self.driver.find_elements(By.XPATH, f'//button[contains(text(), "{self.cert_type}")]')
-        for button in buttons:
-            if button.is_displayed():
+        for button in self.driver.find_elements(By.TAG_NAME, 'button'):
+            if button.is_displayed() and target in self._normalize_cert_text(button.text):
                 button.click()
-                logger.info("✓ 已點擊按鈕")
+                logger.info("✓ 已點擊按鈕: %s", button.text.strip())
                 return (0, "已點擊憑證按鈕")
-        
-        raise Exception("無法自動選擇憑證種類")
+
+        logger.warning("⚠️  頁面上找不到與 CERT_TYPE「%s」相符的憑證選項", self.cert_type)
+        return (-202, "無法自動選擇憑證種類")
+
+    @staticmethod
+    def _normalize_cert_text(text: str) -> str:
+        """正規化憑證文字：去空白、統一「証/證」異體字"""
+        return (text or '').replace('証', '證').replace(' ', '').replace('　', '').strip()
+
+    def _get_radio_label_text(self, radio) -> str:
+        """取得 radio 對應的標籤文字（label[for=id] → 外層 label → 父元素文字）"""
+        radio_id = radio.get_attribute('id')
+        if radio_id:
+            labels = self.driver.find_elements(By.CSS_SELECTOR, f'label[for="{radio_id}"]')
+            if labels and labels[0].text.strip():
+                return labels[0].text
+        for xpath in ('./ancestor::label[1]', './parent::*'):
+            parents = radio.find_elements(By.XPATH, xpath)
+            if parents and parents[0].text.strip():
+                return parents[0].text
+        return radio.get_attribute('value') or ''
 
     def _find_id_input_field(self):
         """
