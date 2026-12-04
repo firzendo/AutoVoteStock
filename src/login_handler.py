@@ -12,6 +12,7 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import Select
 from selenium.webdriver.support import expected_conditions as EC
 import time
+from account_config import get_current_account
 
 
 logger = logging.getLogger(__name__)
@@ -27,7 +28,7 @@ class LoginHandler:
             driver: Selenium WebDriver 實例
         """
         self.driver = driver
-        self.id_number = os.getenv('ID_NUMBER', '')
+        self.id_number, _ = get_current_account()
         self.login_timeout = int(os.getenv('LOGIN_TIMEOUT', '30'))
         self.login_url = os.getenv('LOGIN_URL', '')
         self.logout_url = os.getenv('LOGOUT_URL', 'https://stockservices.tdcc.com.tw/evote/logout.html')
@@ -51,7 +52,7 @@ class LoginHandler:
             tuple: (code, msg) - 0成功，<0為錯誤代碼
         """
         if not self.id_number:
-            return (-200, "身份證字號未設置，請先在.env中設置ID_NUMBER")
+            return (-200, "身份證字號未設置，請先在.env中設置ACCOUNTS與ACCOUNT_INDEX")
         
         # 導向至登入頁面
         if self.login_url:
@@ -311,7 +312,7 @@ class LoginHandler:
             # 1. 讀取身份證號
             id_number = self._get_id_number()
             if not id_number:
-                log_msg_func("⚠️  .env中未設置ID_NUMBER，請先設置身份證字號")
+                log_msg_func("⚠️  .env中未設置ACCOUNTS或ACCOUNT_INDEX超出範圍，請先設置身份證字號")
                 return (False, "未設置身份證")
             
             log_msg_func(f"✓ 已讀取身份證號: {id_number[:4]}****")

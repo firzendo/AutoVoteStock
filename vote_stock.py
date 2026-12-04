@@ -21,6 +21,7 @@ from screenshot_handler import ScreenshotHandler
 from page_navigator import PageNavigator
 from screenshot import execute_final_screenshot
 from report_generator import ReportGenerator
+from account_config import get_folder_name, get_target_indices, set_current_index, load_accounts
 from selenium import webdriver
 
 # 載入.env配置
@@ -31,20 +32,30 @@ load_dotenv()
 
 
 # --- 1. 初始化 Log 系統 ---
-_folder_name = os.getenv('Name', os.getenv('ID_NUMBER', 'default')).strip()
-LOG_DIR = os.path.join("log", _folder_name)
-if not os.path.exists(LOG_DIR):
-    os.makedirs(LOG_DIR)
-
-log_filename = os.path.join(LOG_DIR, datetime.datetime.now().strftime("%Y%m%d_%H%M%S.log"))
-file_handler = logging.FileHandler(log_filename, encoding="utf-8")
-stream_handler = logging.StreamHandler()
+_LOG_FORMAT = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+_file_handler = None
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[file_handler, stream_handler],
+    handlers=[logging.StreamHandler()],
 )
+
+
+def setup_file_log(folder_name: str):
+    """依帳號資料夾切換 log 檔（多帳號時每個帳號各自一個 log）"""
+    global _file_handler
+    root_logger = logging.getLogger()
+    if _file_handler:
+        root_logger.removeHandler(_file_handler)
+        _file_handler.close()
+
+    log_dir = os.path.join("log", folder_name)
+    os.makedirs(log_dir, exist_ok=True)
+    log_filename = os.path.join(log_dir, datetime.datetime.now().strftime("%Y%m%d_%H%M%S.log"))
+    _file_handler = logging.FileHandler(log_filename, encoding="utf-8")
+    _file_handler.setFormatter(_LOG_FORMAT)
+    root_logger.addHandler(_file_handler)
 
 def log_msg(msg: str):
     """同時輸出到 console + log 檔"""
@@ -80,13 +91,16 @@ def setup_chrome_driver():
 
 
 # --- 3. 主程式 ---
-def main():
-    """主程式 - 執行登入和後續操作"""
-    
+def run_account() -> bool:
+    """執行目前帳號的登入、投票、截圖、報告、登出流程，回傳是否正常完成"""
+
+    folder_name = get_folder_name()
+    setup_file_log(folder_name)
+
     log_msg("=" * 60)
-    log_msg("股東e票通輔助工具 - 啟動")
+    log_msg(f"股東e票通輔助工具 - 啟動（帳號: {folder_name}）")
     log_msg("=" * 60)
-    
+
     driver = None
     login_handler = None
     completed_successfully = False
@@ -111,7 +125,6 @@ def main():
         
         # 建立實體
         page_navigator = PageNavigator(driver)
-        folder_name = os.getenv('Name', os.getenv('ID_NUMBER', 'default')).strip()
         screenshot_dir = os.path.join("screenshots", folder_name)
         screenshot_handler = ScreenshotHandler(driver, page_navigator, screenshot_dir=screenshot_dir)
         vote_handler = VoteHandler(driver, page_navigator, screenshot_handler, screenshot_dir=screenshot_dir)
@@ -169,6 +182,32 @@ def main():
 
         log_msg("\n【完成】程式執行結束")
         log_msg("=" * 60)
+
+    return completed_successfully
+
+
+def main():
+    """主程式 - ACCOUNT_INDEX < 0 時依序執行所有帳號，否則只執行指定帳號"""
+    indices = get_target_indices()
+
+    if len(indices) <= 1:
+        if indices:
+            set_current_index(indices[0])
+        run_account()
+        return
+
+    accounts = load_accounts()
+    results = []
+    for i, index in enumerate(indices, 1):
+        set_current_index(index)
+        log_msg(f"\n######## 帳號 {i}/{len(indices)}: {get_folder_name()} ########")
+        results.append((get_folder_name(), run_account()))
+
+    log_msg("\n" + "=" * 60)
+    log_msg(f"全部帳號執行完畢（共 {len(accounts)} 組）")
+    for name, ok in results:
+        log_msg(f"  {'✓' if ok else '❌'} {name}")
+    log_msg("=" * 60)
 
 
 if __name__ == "__main__":
